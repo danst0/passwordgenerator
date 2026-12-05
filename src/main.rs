@@ -720,6 +720,16 @@ mod tests {
     }
 
     #[test]
+    fn portal_color_scheme_unwraps_nested_variants() {
+        // Read reply: (<<uint32 1>>,)
+        let read_reply = (1u32.to_variant().to_variant().to_variant(),).to_variant();
+        assert_eq!(portal_color_scheme(&read_reply), Some(1));
+        // SettingChanged value: <uint32 2>
+        assert_eq!(portal_color_scheme(&2u32.to_variant().to_variant()), Some(2));
+        assert_eq!(portal_color_scheme(&"dark".to_variant()), None);
+    }
+
+    #[test]
     fn superscript_renders_exponents() {
         assert_eq!(superscript(0), "⁰");
         assert_eq!(superscript(7), "⁷");
@@ -730,22 +740,105 @@ mod tests {
 
 fn ensure_system_color_scheme() {
     COLOR_SCHEME_INIT.call_once(|| {
-        if let Some(gtk_settings) = gtk::Settings::default() {
-            if has_gsettings_schema("org.gnome.desktop.interface") {
-                let interface_settings = Settings::new("org.gnome.desktop.interface");
-                apply_system_color_preference(&gtk_settings, &interface_settings);
-                let gtk_settings_for_change = gtk_settings.clone();
-                interface_settings.connect_changed(Some("color-scheme"), move |settings, key| {
-                    if key == "color-scheme" {
-                        apply_system_color_preference(&gtk_settings_for_change, settings);
-                    }
-                });
-                unsafe {
-                    gtk_settings.set_data("system-color-settings", interface_settings);
+        let Some(gtk_settings) = gtk::Settings::default() else {
+            return;
+        };
+        // The XDG Settings portal works inside the Flatpak sandbox and on every
+        // desktop (GNOME, KDE, …); GSettings there only sees the sandbox default.
+        if follow_portal_color_scheme(&gtk_settings) {
+            return;
+        }
+        if has_gsettings_schema("org.gnome.desktop.interface") {
+            let interface_settings = Settings::new("org.gnome.desktop.interface");
+            apply_system_color_preference(&gtk_settings, &interface_settings);
+            let gtk_settings_for_change = gtk_settings.clone();
+            interface_settings.connect_changed(Some("color-scheme"), move |settings, key| {
+                if key == "color-scheme" {
+                    apply_system_color_preference(&gtk_settings_for_change, settings);
                 }
+            });
+            unsafe {
+                gtk_settings.set_data("system-color-settings", interface_settings);
             }
         }
     });
+}
+
+const PORTAL_BUS_NAME: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
+const PORTAL_SETTINGS_IFACE: &str = "org.freedesktop.portal.Settings";
+const APPEARANCE_NAMESPACE: &str = "org.freedesktop.appearance";
+const COLOR_SCHEME_KEY: &str = "color-scheme";
+
+/// Reads `org.freedesktop.appearance color-scheme` from the Settings portal,
+/// applies it and follows later changes. Returns false if the portal is not
+/// available, so the caller can fall back to GSettings.
+fn follow_portal_color_scheme(gtk_settings: &gtk::Settings) -> bool {
+    let Ok(connection) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
+        return false;
+    };
+    let reply = connection.call_sync(
+        Some(PORTAL_BUS_NAME),
+        PORTAL_OBJECT_PATH,
+        PORTAL_SETTINGS_IFACE,
+        "Read",
+        Some(&(APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY).to_variant()),
+        None,
+        gio::DBusCallFlags::NONE,
+        1000,
+        gio::Cancellable::NONE,
+    );
+    let Some(scheme) = reply.ok().and_then(|reply| portal_color_scheme(&reply)) else {
+        return false;
+    };
+    apply_portal_color_scheme(gtk_settings, scheme);
+
+    let gtk_settings_for_change = gtk_settings.clone();
+    #[allow(deprecated)]
+    connection.signal_subscribe(
+        Some(PORTAL_BUS_NAME),
+        Some(PORTAL_SETTINGS_IFACE),
+        Some("SettingChanged"),
+        Some(PORTAL_OBJECT_PATH),
+        Some(APPEARANCE_NAMESPACE),
+        gio::DBusSignalFlags::NONE,
+        move |_, _, _, _, _, params| {
+            if params.n_children() < 3 {
+                return;
+            }
+            let key = params.child_value(1);
+            if key.str() != Some(COLOR_SCHEME_KEY) {
+                return;
+            }
+            if let Some(scheme) = portal_color_scheme(&params.child_value(2)) {
+                apply_portal_color_scheme(&gtk_settings_for_change, scheme);
+            }
+        },
+    );
+    true
+}
+
+/// Extracts the color-scheme value, unwrapping the variant layers the portal
+/// adds (`Read` returns `(<<u>>)`, `SettingChanged` carries `<u>`).
+fn portal_color_scheme(value: &glib::Variant) -> Option<u32> {
+    let mut value = value.clone();
+    loop {
+        if let Some(scheme) = value.get::<u32>() {
+            return Some(scheme);
+        }
+        if value.is_type(glib::VariantTy::VARIANT) {
+            value = value.as_variant()?;
+        } else if value.is_container() && value.n_children() == 1 {
+            value = value.child_value(0);
+        } else {
+            return None;
+        }
+    }
+}
+
+/// 0 = no preference, 1 = prefer dark, 2 = prefer light.
+fn apply_portal_color_scheme(gtk_settings: &gtk::Settings, scheme: u32) {
+    gtk_settings.set_gtk_application_prefer_dark_theme(scheme == 1);
 }
 
 fn has_gsettings_schema(id: &str) -> bool {
